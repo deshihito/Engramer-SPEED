@@ -1,0 +1,12 @@
+[package]
+name = "engramer-core"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust core for Engramer-SPEED: SIMD SwissTable, .engram v1 mmap store, and C-ABI"
+license = "MIT"
+
+[lib]
+name = "engramer_core"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
