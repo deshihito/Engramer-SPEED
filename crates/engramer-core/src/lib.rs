@@ -6,11 +6,13 @@ pub mod fit_radix;
 pub mod hash_table;
 pub mod kkt_solver;
 pub mod mmap_store;
+pub mod wal_store;
 
 pub use fit_radix::{fit_from_docs, fit_from_flat_docs, fit_logits_row, FitError};
 pub use hash_table::{BuildError, Slot, SwissTable, SwissTableView, MAX_FIXED_ORDER};
 pub use kkt_solver::{solve_residual, solve_residual_prenormalized, KktError};
 pub use mmap_store::{MmapStore, StoreError};
+pub use wal_store::{OnlineError, OnlineStore};
 
 #[cfg(test)]
 mod tests {
