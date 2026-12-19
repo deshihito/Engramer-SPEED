@@ -21,27 +21,39 @@ class EngramLogitsProcessor(LogitsProcessor):
             raise ValueError("model output vocabulary is smaller than the adapter vocabulary")
         if self.strength == 0:
             return scores
-        # Only copy the short suffix. Recompute from input_ids so reordered beams
-        # and independent batch items never share mutable generation state.
         suffixes = input_ids[:, -self.adapter.config.max_order :].tolist()
+        match_fn = getattr(self.adapter, "_match", None)
+        if match_fn is not None and hasattr(self.adapter, "_tokens"):
+            rows, tokens, deltas = [], [], []
+            tok_arr = self.adapter._tokens
+            wgt_arr = self.adapter._weights
+            for row, sfx in enumerate(suffixes):
+                sl = match_fn(sfx)
+                if sl is not None:
+                    n = sl.stop - sl.start
+                    rows.extend([row] * n)
+                    tokens.extend(tok_arr[sl].tolist())
+                    deltas.extend(wgt_arr[sl].tolist())
+            return self._apply_flat(rows, tokens, deltas, scores)
         return self._apply(map(self.adapter.lookup, suffixes), scores)
+
+    def _apply_flat(self, rows, tokens, deltas, scores):
+        if not rows:
+            return scores
+        result = scores.clone()
+        base = scores[rows, tokens]
+        adjusted = base + scores.new_tensor(deltas) * self.strength
+        result[rows, tokens] = torch.where(torch.isfinite(adjusted), adjusted, base)
+        return result
 
     def _apply(self, corrections, scores):
         rows, tokens, deltas = [], [], []
         for row, updates in enumerate(corrections):
-            rows.extend([row] * len(updates))
-            tokens.extend(updates)
-            deltas.extend(updates.values())
-        if not rows:
-            return scores
-
-        result = scores.clone()
-        base = scores[rows, tokens]
-        adjusted = base + scores.new_tensor(deltas) * self.strength
-        # Stay additive even when a very large residual overflows fp16. Never
-        # turn an existing -inf mask into a NaN or introduce an infinite score.
-        result[rows, tokens] = torch.where(torch.isfinite(adjusted), adjusted, base)
-        return result
+            if updates:
+                rows.extend([row] * len(updates))
+                tokens.extend(updates)
+                deltas.extend(updates.values())
+        return self._apply_flat(rows, tokens, deltas, scores)
 
 
 class PromptLogitsProcessor(EngramLogitsProcessor):
@@ -94,8 +106,6 @@ class ContinuationLogitsProcessor(EngramLogitsProcessor):
         by_owner = {None: ((), ())}
         for prompt, owner in zip(input_ids.tolist(), matches, strict=True):
             if owner not in by_owner:
-                # Snapshot only coefficients supported by the fitted memory. At a
-                # suffix collision, alternative continuations belong to other facts.
                 context = list(canonical_ids[owner])
                 weights = []
                 for token in answers[owner]:
@@ -111,18 +121,20 @@ class ContinuationLogitsProcessor(EngramLogitsProcessor):
                 raise ValueError("identical model inputs must route to the same correction")
         self.max_steps = max(len(tokens) for tokens, _ in self.paths.values())
 
-    def _correction(self, row, step):
-        tokens, weights = self.paths.get(tuple(row[: self.width]), ((), ()))
-        if step >= len(tokens) or tuple(row[self.width :]) != tokens[:step]:
-            return {}
-        return {tokens[step]: weights[step]}
-
     def __call__(self, input_ids, scores):
         step = input_ids.size(1) - self.width
         if not self.strength or not 0 <= step < self.max_steps:
             return scores
         if scores.size(-1) < self.adapter.config.vocab_size:
             raise ValueError("model vocabulary is smaller than the memory vocabulary")
-        # Check the entire generated prefix so a divergent beam cannot reactivate
-        # merely because its last few tokens collide with a stored suffix.
-        return self._apply((self._correction(row, step) for row in input_ids.tolist()), scores)
+        # Slice prompt & generated continuation separately instead of converting huge contexts repeatedly
+        prompts = input_ids[:, : self.width].tolist()
+        gen = input_ids[:, self.width :].tolist() if step > 0 else None
+        rows, tokens, deltas = [], [], []
+        for row_idx, p in enumerate(prompts):
+            ptoks, pwgts = self.paths.get(tuple(p), ((), ()))
+            if step < len(ptoks) and (gen is None or tuple(gen[row_idx]) == ptoks[:step]):
+                rows.append(row_idx)
+                tokens.append(ptoks[step])
+                deltas.append(pwgts[step])
+        return self._apply_flat(rows, tokens, deltas, scores)

@@ -3,21 +3,40 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
+import struct
 from dataclasses import asdict
-from operator import index
+from operator import index, itemgetter
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import numpy as np
 
+from ._fit import count_transitions_csr, fit_logits
 from .adapter import EngramAdapter, _Config, _vocab_hash
 
 _FILE = "engramer.sqlite3"
+_PACKERS = {k: struct.Struct(f"<{k}i").pack for k in range(1, 65)}
+_UNPACK_I = {k: struct.Struct(f"<{k}i").unpack for k in range(1, 33)}
+_UNPACK_F = {k: struct.Struct(f"<{k}f").unpack for k in range(1, 33)}
+_SQL_BACKOFF = {
+    m: (
+        "SELECT tokens, weights FROM memory WHERE key=?"
+        if m == 1
+        else f"SELECT tokens, weights FROM memory WHERE key IN ({','.join('?' * m)}) ORDER BY length(key) DESC LIMIT 1"
+    )
+    for m in range(1, 33)
+}
 
 
 def _key(ids):
+    if isinstance(ids, (list, tuple)):
+        n = len(ids)
+        packer = _PACKERS.get(n)
+        if packer is not None:
+            return packer(*ids)
     return np.asarray(ids, dtype="<i4").tobytes()
 
 
@@ -29,6 +48,46 @@ def save_ssd(adapter, directory):
     try:
         db = sqlite3.connect(tmp)
         try:
+            db.execute("PRAGMA synchronous=OFF")
+            db.execute("PRAGMA journal_mode=OFF")
+            db.execute("PRAGMA temp_store=MEMORY")
+            db.execute("PRAGMA cache_size=-32768")
+
+            contexts = getattr(adapter, "_contexts", None)
+            offsets = adapter._offsets.tolist()
+            tok_le = np.ascontiguousarray(adapter._tokens, dtype="<i4")
+            wgt_le = np.ascontiguousarray(adapter._weights, dtype="<f4")
+            tok_mv = memoryview(tok_le).cast("B")
+            wgt_mv = memoryview(wgt_le).cast("B")
+
+            records = []
+            if contexts is not None:
+                ctx_le = np.ascontiguousarray(contexts, dtype="<i4")
+                ctx_mv = memoryview(ctx_le).cast("B")
+                max_ord = adapter.config.max_order
+                row_bytes = max_ord * 4
+                pad_counts = (contexts == -1).sum(axis=1).tolist()
+                for row, pad in enumerate(pad_counts):
+                    k_start = row * row_bytes + pad * 4
+                    k_end = (row + 1) * row_bytes
+                    s4 = offsets[row] * 4
+                    e4 = offsets[row + 1] * 4
+                    records.append(
+                        (
+                            bytes(ctx_mv[k_start:k_end]),
+                            bytes(tok_mv[s4:e4]),
+                            bytes(wgt_mv[s4:e4]),
+                        )
+                    )
+            else:
+                for key, row in adapter._index.items():
+                    s4 = offsets[row] * 4
+                    e4 = offsets[row + 1] * 4
+                    records.append((_key(key), bytes(tok_mv[s4:e4]), bytes(wgt_mv[s4:e4])))
+
+            # Pre-sorting by primary key blob eliminates B-tree page splits on WITHOUT ROWID insert
+            records.sort(key=itemgetter(0))
+
             with db:
                 db.execute(
                     "CREATE TABLE memory (key BLOB PRIMARY KEY, tokens BLOB NOT NULL, weights BLOB NOT NULL) WITHOUT ROWID"
@@ -38,17 +97,7 @@ def save_ssd(adapter, directory):
                     "INSERT INTO metadata VALUES (?, ?, ?)",
                     (json.dumps(asdict(adapter.config)), adapter.num_contexts, adapter.nnz),
                 )
-
-                def rows():
-                    for key, row in adapter._index.items():
-                        sl = slice(adapter._offsets[row], adapter._offsets[row + 1])
-                        yield (
-                            _key(key),
-                            adapter._tokens[sl].astype("<i4").tobytes(),
-                            adapter._weights[sl].astype("<f4").tobytes(),
-                        )
-
-                db.executemany("INSERT INTO memory VALUES (?, ?, ?)", rows())
+                db.executemany("INSERT INTO memory VALUES (?, ?, ?)", records)
         finally:
             db.close()
         os.replace(tmp, path / _FILE)
@@ -87,25 +136,56 @@ class SSDMemory:
         return cls(directory, **kwargs)
 
     def lookup(self, ids):
-        suffix = tuple(map(index, ids[-self.config.max_order :]))
-        for order in range(len(suffix), self.config.min_order - 1, -1):
-            if any(t < 0 or t >= self.config.vocab_size for t in suffix[-order:]):
-                continue
-            row = self._db.execute(
-                "SELECT tokens, weights FROM memory WHERE key=?", (_key(suffix[-order:]),)
-            ).fetchone()
-            if row is not None:
-                tokens = np.frombuffer(row[0], dtype="<i4")
-                weights = np.frombuffer(row[1], dtype="<f4")
-                if (
-                    len(tokens) != len(weights)
-                    or not np.isfinite(weights).all()
-                    or np.any(tokens < 0)
-                    or np.any(tokens >= self.config.vocab_size)
-                ):
+        raw_tail = ids[-self.config.max_order :]
+        vocab_size = self.config.vocab_size
+        tail: list[int] = []
+        for x in raw_tail:
+            tid = index(x)
+            if 0 <= tid < vocab_size:
+                tail.append(tid)
+            else:
+                tail.clear()
+        n = len(tail)
+        min_order = self.config.min_order
+        if n < min_order:
+            return {}
+
+        buf = _key(tail)
+        m = n - min_order + 1
+        if m == 1:
+            row = self._db.execute(_SQL_BACKOFF[1], (buf,)).fetchone()
+        else:
+            sql = _SQL_BACKOFF.get(m)
+            if sql is None:
+                sql = f"SELECT tokens, weights FROM memory WHERE key IN ({','.join('?' * m)}) ORDER BY length(key) DESC LIMIT 1"
+            params = tuple(buf[(n - order) << 2 :] for order in range(n, min_order - 1, -1))
+            row = self._db.execute(sql, params).fetchone()
+
+        if row is None:
+            return {}
+
+        tb, wb = row
+        nb = len(tb)
+        if nb != len(wb) or (nb & 3) != 0:
+            raise ValueError("invalid SSD memory row")
+        k = nb >> 2
+        if 1 <= k <= 32:
+            toks = _UNPACK_I[k](tb)
+            wgts = _UNPACK_F[k](wb)
+            for t, w in zip(toks, wgts):
+                if not (0 <= t < vocab_size and math.isfinite(w)):
                     raise ValueError("invalid SSD memory row")
-                return dict(zip(tokens.tolist(), weights.tolist()))
-        return {}
+            return dict(zip(toks, wgts))
+
+        tokens = np.frombuffer(tb, dtype="<i4")
+        weights = np.frombuffer(wb, dtype="<f4")
+        if (
+            len(tokens) != len(weights)
+            or not np.isfinite(weights).all()
+            or (tokens.size and (int(tokens.min()) < 0 or int(tokens.max()) >= vocab_size))
+        ):
+            raise ValueError("invalid SSD memory row")
+        return dict(zip(tokens.tolist(), weights.tolist()))
 
     def close(self):
         self._db.close()
@@ -150,7 +230,6 @@ class OnlineMemory(SSDMemory):
         path = Path(directory)
         path.mkdir(parents=True, exist_ok=True)
         file = path / _FILE
-        # Exclusive creation: never overwrite a previously trained memory.
         with file.open("xb"):
             pass
         db = sqlite3.connect(file)
@@ -184,55 +263,157 @@ class OnlineMemory(SSDMemory):
 
     def update(self, sequences):
         """Accumulate counts and refit only affected suffixes; no replay corpus required."""
-        from ._fit import count_transitions, fit_logits
-
-        table = count_transitions(
-            sequences, self.config.vocab_size, self.config.min_order, self.config.max_order
+        ctx_mat, offsets, tokens, counts = count_transitions_csr(
+            sequences,
+            self.config.vocab_size,
+            self.config.min_order,
+            self.config.max_order,
+            min_count=1,
         )
+        if len(ctx_mat) == 0:
+            return self
+
+        ctx_le = np.ascontiguousarray(ctx_mat, dtype="<i4")
+        ctx_mv = memoryview(ctx_le).cast("B")
+        row_bytes = self.config.max_order * 4
+        pad_counts = (ctx_mat == -1).sum(axis=1).tolist()
+        off_list = offsets.tolist()
+        tok_list = tokens.tolist()
+        cnt_list = counts.tolist()
+
+        blobs: list[bytes] = []
+        upsert_counts: list[tuple[bytes, int, int]] = []
+        for r, pad in enumerate(pad_counts):
+            b = bytes(ctx_mv[r * row_bytes + pad * 4 : (r + 1) * row_bytes])
+            blobs.append(b)
+            for idx_pos in range(off_list[r], off_list[r + 1]):
+                upsert_counts.append((b, tok_list[idx_pos], cnt_list[idx_pos]))
+
+        # Sort by key blob for sequential WITHOUT ROWID B-tree page locality
+        upsert_counts.sort(key=itemgetter(0, 1))
+        blobs.sort()
+
+        min_count = self.config.min_count
+        vocab_size = self.config.vocab_size
+        l1 = self.config.l1
+
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
-            contexts, nnz = self._db.execute("SELECT contexts, nnz FROM metadata").fetchone()
-            for key, counts in table.items():
-                blob = _key(key)
-                self._db.executemany(
-                    "INSERT INTO counts VALUES (?,?,?) ON CONFLICT(key,token) DO UPDATE SET count=count+excluded.count",
-                    [(blob, t, c) for t, c in counts.items()],
-                )
-                old = self._db.execute(
-                    "SELECT length(tokens)/4 FROM memory WHERE key=?", (blob,)
-                ).fetchone()
-                if old:
-                    contexts -= 1
-                    nnz -= old[0]
-                pairs = self._db.execute(
-                    "SELECT token,count FROM counts WHERE key=? ORDER BY token", (blob,)
+            contexts_n, nnz = self._db.execute("SELECT contexts, nnz FROM metadata").fetchone()
+            self._db.executemany(
+                "INSERT INTO counts VALUES (?,?,?) ON CONFLICT(key,token) DO UPDATE SET count=count+excluded.count",
+                upsert_counts,
+            )
+
+            for start in range(0, len(blobs), 450):
+                chunk_blobs = blobs[start : start + 450]
+                ph = ",".join("?" * len(chunk_blobs))
+
+                old_rows = self._db.execute(
+                    f"SELECT length(tokens)/4 FROM memory WHERE key IN ({ph})", chunk_blobs
                 ).fetchall()
-                tokens, frequencies = np.array(pairs, dtype=np.int64).T
-                if frequencies.sum() >= self.config.min_count:
-                    weights = fit_logits(
-                        frequencies,
-                        np.array([0, len(tokens)]),
-                        self.config.vocab_size,
-                        self.config.l1,
+                if old_rows:
+                    contexts_n -= len(old_rows)
+                    nnz -= sum(r[0] for r in old_rows)
+
+                fetched = self._db.execute(
+                    f"SELECT key, token, count FROM counts WHERE key IN ({ph}) ORDER BY key, token",
+                    chunk_blobs,
+                ).fetchall()
+
+                # Group fetched (key, token, count) rows into CSR batch for vectorized fit_logits
+                grp_blobs: list[bytes] = []
+                grp_offsets = [0]
+                flat_t: list[int] = []
+                flat_c: list[int] = []
+                prev_k: bytes | None = None
+                cur_sum = 0
+                cur_t: list[int] = []
+                cur_c: list[int] = []
+                to_delete: list[tuple[bytes]] = []
+                seen_keys: set[bytes] = set()
+
+                for kb, tok_id, cnt_val in fetched:
+                    if kb != prev_k:
+                        if prev_k is not None:
+                            seen_keys.add(prev_k)
+                            if cur_sum >= min_count:
+                                grp_blobs.append(prev_k)
+                                flat_t.extend(cur_t)
+                                flat_c.extend(cur_c)
+                                grp_offsets.append(len(flat_t))
+                            else:
+                                to_delete.append((prev_k,))
+                        prev_k = kb
+                        cur_sum = cnt_val
+                        cur_t = [tok_id]
+                        cur_c = [cnt_val]
+                    else:
+                        cur_sum += cnt_val
+                        cur_t.append(tok_id)
+                        cur_c.append(cnt_val)
+
+                if prev_k is not None:
+                    seen_keys.add(prev_k)
+                    if cur_sum >= min_count:
+                        grp_blobs.append(prev_k)
+                        flat_t.extend(cur_t)
+                        flat_c.extend(cur_c)
+                        grp_offsets.append(len(flat_t))
+                    else:
+                        to_delete.append((prev_k,))
+
+                for kb in chunk_blobs:
+                    if kb not in seen_keys:
+                        to_delete.append((kb,))
+
+                to_upsert: list[tuple[bytes, bytes, bytes]] = []
+                if grp_blobs:
+                    arr_t = np.asarray(flat_t, dtype="<i4")
+                    arr_c = np.asarray(flat_c, dtype=np.int64)
+                    arr_off = np.asarray(grp_offsets, dtype=np.int64)
+                    arr_w = fit_logits(arr_c, arr_off, vocab_size, l1)
+                    keep = arr_w != 0
+                    sizes = np.add.reduceat(keep.astype(np.int64), arr_off[:-1]).tolist()
+
+                    kept_t = np.ascontiguousarray(arr_t[keep], dtype="<i4")
+                    kept_w = np.ascontiguousarray(arr_w[keep], dtype="<f4")
+                    mv_t = memoryview(kept_t).cast("B")
+                    mv_w = memoryview(kept_w).cast("B")
+                    cursor = 0
+                    for kb, sz in zip(grp_blobs, sizes):
+                        if sz > 0:
+                            end_b = (cursor + sz) * 4
+                            start_b = cursor * 4
+                            to_upsert.append(
+                                (kb, bytes(mv_t[start_b:end_b]), bytes(mv_w[start_b:end_b]))
+                            )
+                            contexts_n += 1
+                            nnz += sz
+                            cursor += sz
+                        else:
+                            to_delete.append((kb,))
+
+                if to_delete:
+                    self._db.executemany("DELETE FROM memory WHERE key=?", to_delete)
+                if to_upsert:
+                    self._db.executemany(
+                        "INSERT OR REPLACE INTO memory VALUES (?,?,?)", to_upsert
                     )
-                    keep = weights != 0
-                    if keep.any():
-                        self._db.execute(
-                            "INSERT OR REPLACE INTO memory VALUES (?,?,?)",
-                            (blob, _key(tokens[keep]), weights[keep].astype("<f4").tobytes()),
-                        )
-                        contexts += 1
-                        nnz += int(keep.sum())
-                        continue
-                self._db.execute("DELETE FROM memory WHERE key=?", (blob,))
-            self._db.execute("UPDATE metadata SET contexts=?,nnz=?", (contexts, nnz))
-        self.num_contexts, self.nnz = contexts, nnz
+
+            self._db.execute("UPDATE metadata SET contexts=?,nnz=?", (contexts_n, nnz))
+        self.num_contexts, self.nnz = contexts_n, nnz
         return self
 
     def update_texts(self, texts, tokenizer):
         if isinstance(texts, str):
             raise TypeError("pass a collection of documents")
         self._check_tokenizer(tokenizer)
-        return self.update(
-            tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts
-        )
+        from itertools import islice
+
+        def documents():
+            it = iter(texts)
+            while batch := list(islice(it, 1024)):
+                yield from tokenizer(batch, add_special_tokens=False)["input_ids"]
+
+        return self.update(documents())

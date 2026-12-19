@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+jobs:
+  rust-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test engramer-core (zero-dep offline)
+        run: cargo test --manifest-path crates/engramer-core/Cargo.toml --all-targets
+      - name: Build release cdylib
+        run: cargo build --manifest-path crates/engramer-core/Cargo.toml --release
+
+  python-tests:
+    runs-on: ubuntu-latest
+    needs: rust-core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build native engramer-core shared library
+        run: cargo build --manifest-path crates/engramer-core/Cargo.toml --release
+      - name: Install Python test dependencies
+        run: pip install -e ".[test]"
+      - name: Run pytest suite
+        run: pytest -q

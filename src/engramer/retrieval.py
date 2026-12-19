@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 from collections import defaultdict
@@ -15,12 +16,18 @@ from safetensors.numpy import save_file
 from .adapter import _vocab_hash
 
 _NUMBERS = re.compile(r"\d+(?:[.,]\d+)*")
+_ASCII_DIGIT = re.compile(r"\d")
 _FILE = "prompt_index.safetensors"
 
 
-def _split(text):
+def _split(text: str):
     """Keep leading zeros and number order. Compare the remaining words separately."""
-    normalized = unicodedata.normalize("NFKC", text).casefold()
+    if text.isascii():
+        normalized = text.lower()
+    else:
+        normalized = unicodedata.normalize("NFKC", text).casefold()
+    if not _ASCII_DIGIT.search(normalized):
+        return (), " ".join(normalized.split())
     return tuple(_NUMBERS.findall(normalized)), " ".join(_NUMBERS.sub(" ", normalized).split())
 
 
@@ -52,11 +59,14 @@ class MiniLMEncoder:
     def __call__(self, texts):
         import torch
 
+        # Sort by length to minimize attention padding waste across batches, then restore order
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+        sorted_texts = [texts[i] for i in order]
         pooled = []
         with torch.inference_mode():
-            for start in range(0, len(texts), 32):
+            for start in range(0, len(sorted_texts), 64):
                 inputs = self.tokenizer(
-                    texts[start : start + 32], padding=True, return_tensors="pt"
+                    sorted_texts[start : start + 64], padding=True, return_tensors="pt"
                 )
                 if inputs.input_ids.size(1) > 128:
                     raise ValueError("use standalone questions up to 128 encoder tokens")
@@ -64,7 +74,10 @@ class MiniLMEncoder:
                 hidden = self.model(**inputs).last_hidden_state
                 mask = inputs.attention_mask.unsqueeze(-1)
                 pooled.append(((hidden * mask).sum(1) / mask.sum(1)).float().cpu().numpy())
-        return np.concatenate(pooled)
+        stacked = np.concatenate(pooled)
+        inv = np.empty(len(order), dtype=np.int64)
+        inv[order] = np.arange(len(order), dtype=np.int64)
+        return stacked[inv]
 
 
 class PromptIndex:
@@ -72,22 +85,27 @@ class PromptIndex:
 
     def __init__(self, token_ids, keys, owners, vectors, vocab_hash, encoder):
         self.token_ids = token_ids
-        self.vectors = vectors
+        self.vectors = np.ascontiguousarray(vectors, dtype=np.float32)
         self.keys = keys
-        self.owners = owners
+        self.owners = np.ascontiguousarray(owners, dtype=np.int64)
         self.vocab_hash = vocab_hash
         self.encoder = encoder
         self._buckets = defaultdict(list)
         for row, key in enumerate(keys):
             self._buckets[key].append(row)
+        # Pre-pack contiguous per-bucket owners & vector matrices to eliminate fancy-indexing copies
+        self._packed_buckets = {
+            key: (
+                np.ascontiguousarray(self.owners[rows]),
+                np.ascontiguousarray(self.vectors[rows]),
+                float(math.log1p(len(rows))),
+            )
+            for key, rows in self._buckets.items()
+        }
 
     @classmethod
     def fit(cls, prompts, tokenizer, *, encoder, aliases=None, negatives=()):
-        """Index canonical prompts without answers.
-
-        Aliases map a canonical row ID to other wordings. Negative queries
-        compete with positives in the same numeric bucket but never fire.
-        """
+        """Index canonical prompts without answers."""
         if isinstance(prompts, str):
             raise TypeError("expected a sequence of prompts")
         prompts = list(prompts)
@@ -136,60 +154,92 @@ class PromptIndex:
         if not 0 <= threshold <= 1 or not 0 <= margin <= 2:
             raise ValueError("expected threshold in [0,1] and margin in [0,2]")
         if gate is not None:
-            return [
-                winner if winner is not None and gate.probability(f) >= gate.threshold else None
-                for winner, f in self.candidates(texts)
-            ]
+            cands = self.candidates(texts)
+            valid_idx = [i for i, (w, _) in enumerate(cands) if w is not None]
+            out = [None] * len(cands)
+            if valid_idx:
+                probs = gate.probabilities([cands[i][1] for i in valid_idx])
+                thr = gate.threshold
+                for i, p in zip(valid_idx, probs.tolist()):
+                    if p >= thr:
+                        out[i] = cands[i][0]
+            return out
+
         queries = [_split(text) for text in texts]
-        unique = list(dict.fromkeys(w for k, w in queries if k in self._buckets and w))
+        packed = self._packed_buckets
+        unique = list(dict.fromkeys(w for k, w in queries if k in packed and w))
         if not unique:
             return [None] * len(queries)
-        encoded = dict(zip(unique, _vectors(self.encoder, unique)))
-        matches = []
+        enc_mat = _vectors(self.encoder, unique)
+        word_to_idx = {w: i for i, w in enumerate(unique)}
+
+        # Group unique (key, words) pairs by bucket key for batched BLAS SGEMM
+        by_bucket: dict[tuple[str, ...], list[str]] = defaultdict(list)
+        seen_kw: set[tuple[tuple[str, ...], str]] = set()
         for key, words in queries:
-            rows = self._buckets.get(key)
-            if not rows or not words:
-                matches.append(None)
-                continue
-            scores = self.vectors[rows] @ encoded[words]
-            owners = self.owners[rows]
-            best = int(scores.argmax())
-            top = min(float(scores[best]), 1.0)
-            winner = int(owners[best])
-            other = scores[owners != winner]
-            ambiguous = other.size and top - float(other.max()) <= margin
-            matches.append(
-                winner
-                if winner >= 0 and top >= threshold and top > 0 and not ambiguous
-                else None
-            )
-        return matches
+            if words and key in packed and (key, words) not in seen_kw:
+                seen_kw.add((key, words))
+                by_bucket[key].append(words)
+
+        pair_match: dict[tuple[tuple[str, ...], str], int | None] = {}
+        for key, bucket_words in by_bucket.items():
+            owners, vecs, _ = packed[key]
+            q_mat = enc_mat[[word_to_idx[w] for w in bucket_words]]
+            scores_mat = vecs @ q_mat.T  # [R, B]
+            best_rows = scores_mat.argmax(axis=0)
+            for col, w in enumerate(bucket_words):
+                scores = scores_mat[:, col]
+                best = int(best_rows[col])
+                top = min(float(scores[best]), 1.0)
+                winner = int(owners[best])
+                if winner < 0 or top < threshold or top <= 0:
+                    pair_match[(key, w)] = None
+                    continue
+                other = scores[owners != winner]
+                ambiguous = other.size and top - float(other.max()) <= margin
+                pair_match[(key, w)] = None if ambiguous else winner
+
+        return [pair_match.get((key, words)) if words else None for key, words in queries]
 
     def candidates(self, texts):
         """Return eligible owner and [bias, similarity, gap, competitor, log-count]."""
         queries = [_split(text) for text in texts]
-        unique = list(dict.fromkeys(w for k, w in queries if k in self._buckets and w))
-        encoded = dict(zip(unique, _vectors(self.encoder, unique))) if unique else {}
-        results = []
+        packed = self._packed_buckets
+        unique = list(dict.fromkeys(w for k, w in queries if k in packed and w))
+        if not unique:
+            return [(None, None)] * len(queries)
+        enc_mat = _vectors(self.encoder, unique)
+        word_to_idx = {w: i for i, w in enumerate(unique)}
+
+        by_bucket: dict[tuple[str, ...], list[str]] = defaultdict(list)
+        seen_kw: set[tuple[tuple[str, ...], str]] = set()
         for key, words in queries:
-            rows = self._buckets.get(key)
-            if not rows or not words:
-                results.append((None, None))
-                continue
-            scores = np.clip(self.vectors[rows] @ encoded[words], -1, 1)
-            owners = self.owners[rows]
-            best = int(scores.argmax())
-            winner, top = int(owners[best]), float(scores[best])
-            other = scores[owners != winner]
-            competitor = float(other.max()) if other.size else -1.0
-            gap = top - competitor
-            if winner < 0 or top <= 0 or gap <= 1e-7:
-                results.append((None, None))
-            else:
-                results.append(
-                    (winner, [1.0, top, gap, competitor, float(np.log1p(len(rows)))])
-                )
-        return results
+            if words and key in packed and (key, words) not in seen_kw:
+                seen_kw.add((key, words))
+                by_bucket[key].append(words)
+
+        pair_cand: dict[tuple[tuple[str, ...], str], tuple[int | None, list[float] | None]] = {}
+        for key, bucket_words in by_bucket.items():
+            owners, vecs, log_cnt = packed[key]
+            q_mat = enc_mat[[word_to_idx[w] for w in bucket_words]]
+            scores_mat = np.clip(vecs @ q_mat.T, -1.0, 1.0)
+            best_rows = scores_mat.argmax(axis=0)
+            for col, w in enumerate(bucket_words):
+                scores = scores_mat[:, col]
+                best = int(best_rows[col])
+                winner, top = int(owners[best]), float(scores[best])
+                other = scores[owners != winner]
+                competitor = float(other.max()) if other.size else -1.0
+                gap = top - competitor
+                if winner < 0 or top <= 0 or gap <= 1e-7:
+                    pair_cand[(key, w)] = (None, None)
+                else:
+                    pair_cand[(key, w)] = (winner, [1.0, top, gap, competitor, log_cnt])
+
+        return [
+            pair_cand.get((key, words), (None, None)) if words else (None, None)
+            for key, words in queries
+        ]
 
     def match(self, text, **kwargs):
         return self.match_many([text], **kwargs)[0]
@@ -211,16 +261,7 @@ class PromptIndex:
         gate=None,
         answer_ids=None,
     ):
-        """Bind to one input batch, correcting only the first token by default.
-
-        For multi-token answers, supply one nonempty, unpadded sequence of
-        continuation IDs per canonical prompt in registration order. The IDs
-        must be the exact suffixes used when fitting the memory, including any
-        leading-space tokenization. Never supply test labels ordered by query.
-        Only positive, memory-supported steps on a matching path are biased.
-        Divergence, a missing step or the end of the path stops correction.
-        Rebind after updates to the memory, index or answer paths.
-        """
+        """Bind to one input batch, correcting only the first token by default."""
         from .generation import ContinuationLogitsProcessor, PromptLogitsProcessor
 
         self._check(tokenizer)
@@ -283,8 +324,8 @@ class PromptIndex:
             or vectors.ndim != 2
             or len(vectors) != len(keys)
             or not np.isfinite(vectors).all()
-            or owners.min() < -1
-            or owners.max() >= len(ids)
+            or int(owners.min()) < -1
+            or int(owners.max()) >= len(ids)
             or any(
                 not tokens or any(type(i) is not int or not 0 <= i < vocab_size for i in tokens)
                 for tokens in ids
