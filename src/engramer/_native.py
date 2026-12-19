@@ -68,6 +68,19 @@ def load_native():
                 ]
                 lib.engramer_lookup.restype = ctypes.c_size_t
 
+                lib.engramer_lookup_batch.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.c_size_t,
+                    ctypes.c_size_t,
+                    ctypes.c_float,
+                    ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.POINTER(ctypes.c_float),
+                    ctypes.c_size_t,
+                ]
+                lib.engramer_lookup_batch.restype = ctypes.c_size_t
+
                 lib.engramer_save_csr.argtypes = [
                     ctypes.c_char_p,
                     ctypes.c_uint32,
@@ -211,6 +224,36 @@ class MmapEngramNative:
         if n == 0:
             return {}
         return {int(tok_ptr[i]): float(log_ptr[i]) for i in range(n)}
+
+    def lookup_batch(
+        self, batch_ids: np.ndarray, strength: float = 1.0, max_entries: int | None = None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        arr = np.ascontiguousarray(batch_ids, dtype=np.uint32)
+        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+            return (
+                np.empty(0, dtype=np.uint32),
+                np.empty(0, dtype=np.uint32),
+                np.empty(0, dtype=np.float32),
+            )
+        bsz, seq_len = arr.shape
+        cap = max_entries if max_entries is not None else max(bsz * 16, 64)
+        out_rows = np.empty(cap, dtype=np.uint32)
+        out_toks = np.empty(cap, dtype=np.uint32)
+        out_dels = np.empty(cap, dtype=np.float32)
+        n = int(
+            self._lib.engramer_lookup_batch(
+                self._handle,
+                arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                bsz,
+                seq_len,
+                float(strength),
+                out_rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                out_toks.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                out_dels.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                cap,
+            )
+        )
+        return out_rows[:n], out_toks[:n], out_dels[:n]
 
     def close(self) -> None:
         if getattr(self, "_handle", None):

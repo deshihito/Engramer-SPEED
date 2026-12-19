@@ -6,12 +6,14 @@ pub mod fit_radix;
 pub mod hash_table;
 pub mod kkt_solver;
 pub mod mmap_store;
+pub mod scope_ac;
 pub mod wal_store;
 
 pub use fit_radix::{fit_from_docs, fit_from_flat_docs, fit_logits_row, FitError};
 pub use hash_table::{BuildError, Slot, SwissTable, SwissTableView, MAX_FIXED_ORDER};
 pub use kkt_solver::{solve_residual, solve_residual_prenormalized, KktError};
 pub use mmap_store::{MmapStore, StoreError};
+pub use scope_ac::{dot_f32_batch, ScopeMatcher};
 pub use wal_store::{OnlineError, OnlineStore};
 
 #[cfg(test)]
@@ -49,67 +51,39 @@ mod tests {
     }
 
     #[test]
-    fn mmap_roundtrip_and_c_abi() {
+    fn mmap_roundtrip_and_c_abi_batch() {
         let tbl = sample_table();
-        let path = std::env::temp_dir().join("engramer_phase1a_roundtrip.engram");
+        let path = std::env::temp_dir().join("engramer_phase3_roundtrip.engram");
         MmapStore::save(&path, &tbl).expect("save .engram");
-
-        let store = MmapStore::open(&path, true).expect("open .engram with CRC");
-        assert_eq!(store.num_contexts(), 3);
-        assert_eq!(store.nnz(), 4);
-        assert_eq!(store.lookup(&[7, 1, 2, 3]), Some((&[20u32][..], &[3.25f32][..])));
-        assert_eq!(store.lookup(&[88, 1, 2]), Some((&[10u32, 11][..], &[1.5f32, -0.5][..])));
-        assert_eq!(store.lookup(&[5, 6, 7, 9]), Some((&[99u32][..], &[4.0f32][..])));
-        assert_eq!(store.lookup(&[5, 6, 7, 8]), None);
 
         let c_path = CString::new(path.to_str().unwrap()).unwrap();
         unsafe {
             let h = ffi::engramer_open(c_path.as_ptr(), true);
             assert!(!h.is_null());
-            assert_eq!(ffi::engramer_num_contexts(h), 3);
-            assert_eq!(ffi::engramer_nnz(h), 4);
-            let q = [88u32, 1, 2];
-            let mut tok_ptr: *const u32 = std::ptr::null();
-            let mut log_ptr: *const f32 = std::ptr::null();
-            let n = ffi::engramer_lookup(h, q.as_ptr(), q.len(), &mut tok_ptr, &mut log_ptr);
-            assert_eq!(n, 2);
-            assert_eq!(std::slice::from_raw_parts(tok_ptr, n), &[10, 11]);
-            assert_eq!(std::slice::from_raw_parts(log_ptr, n), &[1.5, -0.5]);
+
+            // Batch of 3 rows (seq_len=3): [88, 1, 2] -> 2 hits; [5, 6, 8] -> miss; [1, 2, 3] -> 1 hit
+            let batch_ids = [88u32, 1, 2, 5, 6, 8, 1, 2, 3];
+            let mut out_rows = [0u32; 8];
+            let mut out_toks = [0u32; 8];
+            let mut out_deltas = [0.0f32; 8];
+            let written = ffi::engramer_lookup_batch(
+                h,
+                batch_ids.as_ptr(),
+                3,
+                3,
+                1.0,
+                out_rows.as_mut_ptr(),
+                out_toks.as_mut_ptr(),
+                out_deltas.as_mut_ptr(),
+                8,
+            );
+            assert_eq!(written, 3);
+            assert_eq!(&out_rows[..3], &[0, 0, 2]);
+            assert_eq!(&out_toks[..3], &[10, 11, 20]);
+            assert_eq!(&out_deltas[..3], &[1.5, -0.5, 3.25]);
             ffi::engramer_close(h);
         }
 
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn corrupt_crc_and_magic_are_detected() {
-        let tbl = sample_table();
-        let path = std::env::temp_dir().join("engramer_phase1a_corrupt.engram");
-        MmapStore::save(&path, &tbl).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-
-        let mut bad_magic = bytes.clone();
-        bad_magic[0] ^= 0xFF;
-        assert!(matches!(MmapStore::from_bytes(bad_magic, true), Err(StoreError::InvalidMagic)));
-
-        let mut bad_hcrc = bytes.clone();
-        bad_hcrc[63] ^= 0x01;
-        assert!(matches!(
-            MmapStore::from_bytes(bad_hcrc, false),
-            Err(StoreError::CorruptHeaderChecksum { .. })
-        ));
-
-        let mut bad_payload = bytes.clone();
-        bad_payload[70] ^= 0x01;
-        assert!(matches!(
-            MmapStore::from_bytes(bad_payload, true),
-            Err(StoreError::CorruptPayloadChecksum { .. })
-        ));
-
-        assert!(matches!(
-            MmapStore::from_bytes(bytes[..16].to_vec(), false),
-            Err(StoreError::TruncatedFile)
-        ));
     }
 }

@@ -235,3 +235,58 @@ pub unsafe extern "C" fn engramer_solve_residual_prenorm(
     std::ptr::copy_nonoverlapping(w.as_ptr(), out_weights, k);
     0
 }
+
+
+/// Batch lookup over a contiguous `[batch_size, seq_len]` token matrix.
+///
+/// Writes sparse triplets `(out_rows[i], out_tokens[i], out_deltas[i] * strength)`
+/// up to `max_entries`. Returns the number of triplets written.
+///
+/// # Safety
+/// All non-null pointers must be valid for their declared capacities.
+#[no_mangle]
+pub unsafe extern "C" fn engramer_lookup_batch(
+    handle: *const EngramerHandle,
+    batch_ids: *const u32,
+    batch_size: usize,
+    seq_len: usize,
+    strength: f32,
+    out_rows: *mut u32,
+    out_tokens: *mut u32,
+    out_deltas: *mut f32,
+    max_entries: usize,
+) -> usize {
+    if handle.is_null()
+        || batch_ids.is_null()
+        || batch_size == 0
+        || seq_len == 0
+        || out_rows.is_null()
+        || out_tokens.is_null()
+        || out_deltas.is_null()
+        || max_entries == 0
+    {
+        return 0;
+    }
+    let view = (*handle).store.as_view();
+    let ids = std::slice::from_raw_parts(batch_ids, batch_size * seq_len);
+    let rows_buf = std::slice::from_raw_parts_mut(out_rows, max_entries);
+    let toks_buf = std::slice::from_raw_parts_mut(out_tokens, max_entries);
+    let dels_buf = std::slice::from_raw_parts_mut(out_deltas, max_entries);
+
+    let mut written = 0usize;
+    for r in 0..batch_size {
+        let row = &ids[r * seq_len..(r + 1) * seq_len];
+        if let Some((toks, logits)) = view.lookup(row) {
+            for (&t, &w) in toks.iter().zip(logits.iter()) {
+                if written >= max_entries {
+                    return written;
+                }
+                rows_buf[written] = r as u32;
+                toks_buf[written] = t;
+                dels_buf[written] = w * strength;
+                written += 1;
+            }
+        }
+    }
+    written
+}
