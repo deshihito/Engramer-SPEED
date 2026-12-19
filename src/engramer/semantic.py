@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
+from collections import defaultdict
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -37,35 +39,41 @@ _NEGATION = (
     "でない",
     "ないで",
 )
+_FOCUS_PREFIX_RE = re.compile(r"^(?:not|ignore|skip|disregard)\b[^,:;.]*[,:;.]")
+_FOCUS_EN_RE = re.compile(r"[,;]\s*(?:not|rather than|instead of)\b")
+_FOCUS_JA_RE = re.compile(r"(?:ではなくて?|じゃなくて?|でなく|を除いて)[、, ]*")
+_NON_ALNUM_ASCII_RE = re.compile(r"[^a-z0-9]+")
 
 
-def _normalize(s):
+def _normalize(s: str) -> str:
+    if s.isascii():
+        return " ".join(s.lower().split())
     return " ".join(unicodedata.normalize("NFKC", s).casefold().split())
 
 
 @lru_cache(maxsize=512)
 def _pattern(terms):
-    # Latin phrases must not match inside a word, e.g. 'rent' in 'current'.
+    if not terms:
+        return None
     parts = []
     for word in terms:
-        prefix = r"(?<![a-z])" if re.match("[a-z]", word) else ""
-        suffix = r"(?![a-z])" if re.search("[a-z]$", word) else ""
+        prefix = r"(?<![a-z])" if ("a" <= word[0] <= "z") else ""
+        suffix = r"(?![a-z])" if ("a" <= word[-1] <= "z") else ""
         parts.append(prefix + re.escape(word) + suffix)
     return re.compile("|".join(parts))
 
 
+_NEGATION_RE = _pattern(_NEGATION)
+
+
 def _contains(text, terms):
-    return bool(terms and _pattern(terms).search(text))
+    pat = _pattern(terms)
+    return bool(pat is not None and pat.search(text))
 
 
 @dataclass(frozen=True)
 class Scope:
-    """Domain terms for the expected subject, property and namespace.
-
-    The first three fields provide soft evidence. Explicit exclude terms are vetoes.
-    Use short domain terms. Conflicts are vetoes within the requested part
-    of a contrast. This uses a small English/Japanese heuristic, not a parser.
-    """
+    """Domain terms for the expected subject, property and namespace."""
 
     entity: tuple[str, ...] = ()
     relation: tuple[str, ...] = ()
@@ -83,36 +91,63 @@ class Scope:
                 not isinstance(t, str) or not t.strip() for t in values
             ):
                 raise ValueError("scope fields need lists or tuples of nonempty strings")
-            object.__setattr__(self, field, tuple(dict.fromkeys(map(_normalize, values))))
+            normed = tuple(dict.fromkeys(map(_normalize, values)))
+            object.__setattr__(self, field, normed)
+            object.__setattr__(self, f"_{field}_re", _pattern(normed))
 
-    def features(self, text):
-        return tuple(
-            float(_contains(text, terms)) if terms else 0.5
-            for terms in (self.entity, self.relation, self.namespace)
+    def features(self, text: str) -> tuple[float, float, float]:
+        e_re = self._entity_re
+        r_re = self._relation_re
+        n_re = self._namespace_re
+        return (
+            0.5 if e_re is None else float(e_re.search(text) is not None),
+            0.5 if r_re is None else float(r_re.search(text) is not None),
+            0.5 if n_re is None else float(n_re.search(text) is not None),
         )
 
-    def signature(self, text):
+    def signature(self, text: str) -> tuple[float, float, float, float]:
         """Describe slot presence, not the answer or the identity of the positive row."""
         focus = _focus(text)
-        return (*self.features(focus), float(_contains(focus, self.conflicts)))
+        c_re = self._conflicts_re
+        return (
+            *self.features(focus),
+            0.0 if c_re is None else float(c_re.search(focus) is not None),
+        )
 
 
-def _focus(text):
+def _focus(text: str) -> str:
     """Conservative split for common contrasts. The complete input is still embedded."""
-    text = re.sub(r"^(?:not|ignore|skip|disregard)\b[^,:;.]*[,:;.]", "", text)
-    text = re.split(r"[,;]\s*(?:not|rather than|instead of)\b", text, maxsplit=1)[0]
-    text = re.split(r"(?:ではなくて?|じゃなくて?|でなく|を除いて)[、, ]*", text)[-1]
+    if (
+        "," not in text
+        and ";" not in text
+        and "で" not in text
+        and "じ" not in text
+        and "を" not in text
+        and not text.startswith(("not", "ignore", "skip", "disregard"))
+    ):
+        return text.strip()
+    text = _FOCUS_PREFIX_RE.sub("", text)
+    text = _FOCUS_EN_RE.split(text, maxsplit=1)[0]
+    text = _FOCUS_JA_RE.split(text)[-1]
     return text.strip()
 
 
-def _shingles(text):
-    # Spaces and punctuation do not carry lexical evidence.
-    s = "".join(c for c in text if c.isalnum())
-    return {s[i : i + 2] for i in range(max(1, len(s) - 1))} if s else set()
+def _shingles(text: str) -> frozenset[str]:
+    if text.isascii():
+        s = _NON_ALNUM_ASCII_RE.sub("", text)
+    else:
+        s = "".join(c for c in text if c.isalnum())
+    if not s:
+        return frozenset()
+    n = len(s)
+    return frozenset(s[i : i + 2] for i in range(1 if n <= 1 else n - 1))
 
 
-def _overlap(left, right):
-    return 2 * len(left & right) / max(1, len(left) + len(right))
+def _overlap(left: frozenset[str], right: frozenset[str]) -> float:
+    total = len(left) + len(right)
+    if total == 0:
+        return 0.0
+    return 2.0 * len(left & right) / total
 
 
 class SemanticGate(ConfidenceGate):
@@ -140,14 +175,7 @@ class SemanticGate(ConfidenceGate):
 
 
 class SemanticIndex(PromptIndex):
-    """PromptIndex-compatible guarded router with a shared ridge projection.
-
-    Explicit negatives are always retained. Mining operates independently inside
-    each numeric bucket. Projection supervision is a sequence of (text, owner)
-    pairs, separate from the classifier and calibration sets. If omitted, use aliases.
-    With preserve_canonical=True an unambiguous exact normalized registration
-    may bypass the learned threshold. Explicit vetoes still take precedence.
-    """
+    """PromptIndex-compatible guarded router with a shared ridge projection."""
 
     @classmethod
     def fit(
@@ -201,8 +229,6 @@ class SemanticIndex(PromptIndex):
         if project:
             if projection_pairs is None:
                 projection_pairs = [(a, i) for i, variants in aliases.items() for a in variants]
-            # De-duplicate masked templates. Repeating a sentence for 64 IDs must
-            # not multiply its statistical weight or silently dilute the ridge.
             pairs = {}
             for text, i in projection_pairs:
                 if type(i) is not int or not 0 <= i < len(prompts):
@@ -248,10 +274,11 @@ class SemanticIndex(PromptIndex):
         self.forms = forms
         self.scopes = scopes
         self.projection = projection
-        self._projected = projection(vectors) if projection is not None else vectors
+        self._projected = np.ascontiguousarray(
+            projection(self.vectors) if projection is not None else self.vectors,
+            dtype=np.float32,
+        )
         self._lex = [_shingles(f) for f in forms]
-        # Only compare signatures where all eligible records share one schema.
-        # Mixed schemas cannot compare a negative against a single reference.
         self._signatures = {}
         self._schema = {}
         if any(s.mismatch_penalty for s in scopes):
@@ -265,66 +292,137 @@ class SemanticIndex(PromptIndex):
                             [scope.signature(forms[i]) for i in rows], dtype=np.float32
                         )
 
+        # Pre-pack per-bucket contiguous matrices and per-owner lexical sets
+        self._sem_buckets = {}
+        for key, rows in self._buckets.items():
+            b_owners = np.ascontiguousarray(self.owners[rows])
+            b_vecs = np.ascontiguousarray(self.vectors[rows])
+            b_proj = np.ascontiguousarray(self._projected[rows])
+            neg_mask = b_owners < 0
+            has_neg = bool(neg_mask.any())
+            owner_rows: dict[int, tuple[np.ndarray, list[frozenset[str]]]] = {}
+            for local_i, r in enumerate(rows):
+                ow = int(b_owners[local_i])
+                if ow >= 0:
+                    owner_rows.setdefault(ow, ([], []))[0].append(local_i)
+                    owner_rows[ow][1].append(self._lex[r])
+            owner_packed = {
+                ow: (np.asarray(loc_idx, dtype=np.int64), lex_list)
+                for ow, (loc_idx, lex_list) in owner_rows.items()
+            }
+            self._sem_buckets[key] = (
+                b_owners,
+                b_vecs,
+                b_proj,
+                neg_mask,
+                has_neg,
+                float(math.log1p(len(rows))),
+                owner_packed,
+            )
+
     def candidates(self, texts):
         """Return eligible owner and semantic gate features. A veto cannot be overridden."""
         if isinstance(texts, str):
             raise TypeError("pass a sequence of questions")
         queries = [_split(t) for t in texts]
-        unique = list(dict.fromkeys(w for key, w in queries if key in self._buckets and w))
+        sem_buckets = self._sem_buckets
+        unique = list(dict.fromkeys(w for key, w in queries if key in sem_buckets and w))
         if not unique:
             return [(None, None)] * len(queries)
+
         raw = _vectors(self.encoder, unique)
         projected = self.projection(raw) if self.projection is not None else raw
-        encoded = dict(zip(unique, zip(raw, projected)))
-        result = []
+        word_to_idx = {w: i for i, w in enumerate(unique)}
+
+        by_bucket: dict[tuple[str, ...], list[str]] = defaultdict(list)
+        seen_kw: set[tuple[tuple[str, ...], str]] = set()
         for key, words in queries:
-            rows = self._buckets.get(key)
-            if not rows or not words:
-                result.append((None, None))
-                continue
-            query, mapped = encoded[words]
-            owners = self.owners[rows]
-            cos = np.clip(self.vectors[rows] @ query, -1, 1)
-            proj = np.clip(self._projected[rows] @ mapped, -1, 1)
-            scores = 0.25 * cos + 0.75 * proj
-            if key in self._schema:
-                rule = self._schema[key]
-                signature = np.asarray(rule.signature(words), dtype=np.float32)
-                errors = np.abs(self._signatures[key] - signature).sum(axis=1)
-                scores = np.maximum(-1, scores - rule.mismatch_penalty * errors)
-            best = int(scores.argmax())
-            owner = int(owners[best])
-            top = float(scores[best])
-            other = scores[owners != owner]
-            gap = top - (float(other.max()) if other.size else -1.0)
-            if owner < 0 or top <= 0 or gap <= 1e-7:
-                result.append((None, None))
-                continue
-            scope = self.scopes[owner]
-            if _contains(words, scope.exclude) or _contains(_focus(words), scope.conflicts):
-                result.append((None, None))
-                continue
-            neg = scores[owners < 0]
-            neg_top = float(neg.max()) if neg.size else -1.0
-            mine = owners == owner
-            lex = _shingles(words)
-            overlap = max(_overlap(lex, self._lex[rows[i]]) for i in np.flatnonzero(mine))
-            features = [
-                1.0,
-                top,
-                float(cos[best]),
-                gap,
-                neg_top,
-                top - neg_top,
-                float(np.log1p(len(rows))),
-                overlap,
-                float(np.var(scores[mine])),
-                *scope.features(words),
-                float(_contains(words, _NEGATION)),
-                float(bool(neg.size)),
-            ]
-            result.append((owner, features))
-        return result
+            if words and key in sem_buckets and (key, words) not in seen_kw:
+                seen_kw.add((key, words))
+                by_bucket[key].append(words)
+
+        pair_cand: dict[tuple[tuple[str, ...], str], tuple[int | None, list[float] | None]] = {}
+        has_proj = self.projection is not None
+
+        for key, bucket_words in by_bucket.items():
+            (
+                b_owners,
+                b_vecs,
+                b_proj,
+                neg_mask,
+                has_neg,
+                log_rows,
+                owner_packed,
+            ) = sem_buckets[key]
+            w_indices = [word_to_idx[w] for w in bucket_words]
+            q_raw = raw[w_indices]
+            cos_mat = np.clip(b_vecs @ q_raw.T, -1.0, 1.0)
+            if has_proj:
+                q_proj = projected[w_indices]
+                proj_mat = np.clip(b_proj @ q_proj.T, -1.0, 1.0)
+                scores_mat = 0.25 * cos_mat + 0.75 * proj_mat
+            else:
+                scores_mat = cos_mat.copy()
+
+            rule = self._schema.get(key)
+            if rule is not None:
+                sigs = np.array([rule.signature(w) for w in bucket_words], dtype=np.float32)
+                # self._signatures[key] is [R, 4], sigs is [B, 4] -> errors [R, B]
+                errors = np.abs(self._signatures[key][:, None, :] - sigs[None, :, :]).sum(axis=2)
+                scores_mat = np.maximum(-1.0, scores_mat - rule.mismatch_penalty * errors)
+
+            best_rows = scores_mat.argmax(axis=0)
+            has_neg_f = float(has_neg)
+
+            for col, words in enumerate(bucket_words):
+                scores = scores_mat[:, col]
+                best = int(best_rows[col])
+                owner = int(b_owners[best])
+                top = float(scores[best])
+                if owner < 0 or top <= 0.0:
+                    pair_cand[(key, words)] = (None, None)
+                    continue
+                other = scores[b_owners != owner]
+                gap = top - (float(other.max()) if other.size else -1.0)
+                if gap <= 1e-7:
+                    pair_cand[(key, words)] = (None, None)
+                    continue
+
+                scope = self.scopes[owner]
+                if (scope._exclude_re is not None and scope._exclude_re.search(words)) or (
+                    scope._conflicts_re is not None
+                    and scope._conflicts_re.search(_focus(words))
+                ):
+                    pair_cand[(key, words)] = (None, None)
+                    continue
+
+                neg_top = float(scores[neg_mask].max()) if has_neg else -1.0
+                mine_idx, mine_lex = owner_packed[owner]
+                lex = _shingles(words)
+                overlap = max(_overlap(lex, proto_lex) for proto_lex in mine_lex)
+                mine_scores = scores[mine_idx]
+                proto_var = 0.0 if mine_scores.size <= 1 else float(np.var(mine_scores))
+
+                features = [
+                    1.0,
+                    top,
+                    float(cos_mat[best, col]),
+                    gap,
+                    neg_top,
+                    top - neg_top,
+                    log_rows,
+                    overlap,
+                    proto_var,
+                    *scope.features(words),
+                    float(_NEGATION_RE is not None and _NEGATION_RE.search(words) is not None),
+                    has_neg_f,
+                ]
+                pair_cand[(key, words)] = (owner, features)
+
+        return [
+            pair_cand.get((key, words), (None, None)) if words else (None, None)
+            for key, words in queries
+        ]
 
     def _trusted(self, text, owner):
         return self.canonical is not None and self.canonical[owner] == _normalize(text)
@@ -334,25 +432,38 @@ class SemanticIndex(PromptIndex):
             raise ValueError("invalid threshold or margin")
         if gate is not None and not isinstance(gate, SemanticGate):
             raise TypeError("SemanticIndex requires a SemanticGate")
-        result = []
         if isinstance(texts, str):
             raise TypeError("pass a sequence of questions")
         texts = list(texts)
-        for text, (owner, f) in zip(texts, self.candidates(texts), strict=True):
+        cands = self.candidates(texts)
+        n = len(texts)
+        result: list[int | None] = [None] * n
+
+        if gate is None:
+            for i, (text, (owner, f)) in enumerate(zip(texts, cands, strict=True)):
+                if owner is None:
+                    continue
+                if self._trusted(text, owner) or (f[1] >= threshold and f[3] > margin):
+                    result[i] = owner
+            return result
+
+        to_score_idx: list[int] = []
+        to_score_feats: list[list[float]] = []
+        for i, (text, (owner, f)) in enumerate(zip(texts, cands, strict=True)):
             if owner is None:
-                result.append(None)
                 continue
-            # Opt-in exact replay only after ties, negative winners and explicit
-            # exclusions are ruled out. Preserve every digit and its position.
             if self._trusted(text, owner):
-                result.append(owner)
-                continue
-            accept = (
-                gate.probability(f) >= gate.threshold
-                if gate is not None
-                else f[1] >= threshold and f[3] > margin
-            )
-            result.append(owner if accept else None)
+                result[i] = owner
+            else:
+                to_score_idx.append(i)
+                to_score_feats.append(f)
+
+        if to_score_idx:
+            probs = gate.probabilities(to_score_feats)
+            thr = gate.threshold
+            for i, p in zip(to_score_idx, probs.tolist()):
+                if p >= thr:
+                    result[i] = cands[i][0]
         return result
 
     def save_pretrained(self, directory):
@@ -391,6 +502,13 @@ class SemanticIndex(PromptIndex):
         ids = json.loads(meta["tokens"])
         forms = json.loads(meta["forms"])
         scopes = [Scope(**s) for s in json.loads(meta["scopes"])]
+        valid_owners = False
+        if owners.dtype == np.int64 and owners.shape == (len(keys),) and len(keys) > 0:
+            omin, omax = int(owners.min()), int(owners.max())
+            if omin >= -1 and omax < len(ids) and len(ids) > 0:
+                seen = np.zeros(len(ids), dtype=bool)
+                seen[owners[owners >= 0]] = True
+                valid_owners = bool(seen.all())
         if (
             not ids
             or not keys
@@ -398,11 +516,7 @@ class SemanticIndex(PromptIndex):
             or len(scopes) != len(ids)
             or any(not isinstance(w, str) or not w for w in forms)
             or any(not isinstance(k, str) for key in keys for k in key)
-            or owners.dtype != np.int64
-            or owners.shape != (len(keys),)
-            or owners.min() < -1
-            or owners.max() >= len(ids)
-            or set(owners[owners >= 0]) != set(range(len(ids)))
+            or not valid_owners
             or vectors.ndim != 2
             or len(vectors) != len(keys)
             or not vectors.shape[1]
@@ -415,8 +529,8 @@ class SemanticIndex(PromptIndex):
         ):
             raise ValueError("invalid semantic index data")
         by_owner = {}
-        for owner, key in zip(owners, keys, strict=True):
-            if owner >= 0 and by_owner.setdefault(int(owner), key) != key:
+        for owner, key in zip(owners.tolist(), keys, strict=True):
+            if owner >= 0 and by_owner.setdefault(owner, key) != key:
                 raise ValueError("inconsistent numeric keys for owner")
         canonical = json.loads(meta.get("canonical", "null"))
         if canonical is not None and (

@@ -1,8 +1,11 @@
-//! C-ABI exports for zero-copy `.engram` v1 lookup from C/C++ (e.g. llama.cpp) and ctypes.
+//! C-ABI exports for zero-copy `.engram` v1 lookup, KKT residual solving,
+//! and batch lookup from C/C++ (e.g. llama.cpp) and Python ctypes.
 
 use std::ffi::CStr;
 use std::os::raw::c_char;
 
+use crate::hash_table::SwissTable;
+use crate::kkt_solver::{solve_residual, solve_residual_prenormalized};
 use crate::mmap_store::MmapStore;
 
 /// Opaque handle to an open `.engram` v1 `MmapStore`.
@@ -105,4 +108,130 @@ pub unsafe extern "C" fn engramer_lookup(
             0
         }
     }
+}
+
+/// Build and save a `.engram` v1 file directly from flat CSR arrays.
+/// Returns `0` on success, negative error code on failure.
+///
+/// # Safety
+/// All slice pointers must be valid for their declared lengths and `path_utf8` NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn engramer_save_csr(
+    path_utf8: *const c_char,
+    vocab_size: u32,
+    max_order: u8,
+    contexts_ptr: *const u32,
+    lengths_ptr: *const u8,
+    num_contexts: usize,
+    csr_offsets_ptr: *const u32,
+    csr_tokens_ptr: *const u32,
+    csr_logits_ptr: *const f32,
+    nnz: usize,
+) -> i32 {
+    if path_utf8.is_null() || csr_offsets_ptr.is_null() {
+        return -1;
+    }
+    let Ok(path_str) = CStr::from_ptr(path_utf8).to_str() else {
+        return -2;
+    };
+    let contexts = if num_contexts == 0 {
+        &[][..]
+    } else if contexts_ptr.is_null() {
+        return -3;
+    } else {
+        std::slice::from_raw_parts(contexts_ptr, num_contexts * (max_order as usize))
+    };
+    let lengths = if num_contexts == 0 {
+        &[][..]
+    } else if lengths_ptr.is_null() {
+        return -4;
+    } else {
+        std::slice::from_raw_parts(lengths_ptr, num_contexts)
+    };
+    let csr_offsets = std::slice::from_raw_parts(csr_offsets_ptr, num_contexts + 1).to_vec();
+    let csr_tokens = if nnz == 0 {
+        Vec::new()
+    } else if csr_tokens_ptr.is_null() {
+        return -5;
+    } else {
+        std::slice::from_raw_parts(csr_tokens_ptr, nnz).to_vec()
+    };
+    let csr_logits = if nnz == 0 {
+        Vec::new()
+    } else if csr_logits_ptr.is_null() {
+        return -6;
+    } else {
+        std::slice::from_raw_parts(csr_logits_ptr, nnz).to_vec()
+    };
+
+    let Ok(table) = SwissTable::from_csr(
+        vocab_size,
+        max_order,
+        contexts,
+        lengths,
+        csr_offsets,
+        csr_tokens,
+        csr_logits,
+    ) else {
+        return -7;
+    };
+    match MmapStore::save(path_str, &table) {
+        Ok(()) => 0,
+        Err(_) => -8,
+    }
+}
+
+/// Exact KKT residual solver C-ABI over raw `f32` reference logits `[0..vocab_size)`.
+/// Writes `k` `f32` weights into `out_weights`. Returns `0` on success, `< 0` on error.
+///
+/// # Safety
+/// Pointer arguments must be valid for their declared lengths.
+#[no_mangle]
+pub unsafe extern "C" fn engramer_solve_residual(
+    logits_ptr: *const f32,
+    vocab_size: usize,
+    tokens_ptr: *const u32,
+    counts_ptr: *const f64,
+    k: usize,
+    l1: f64,
+    out_weights: *mut f32,
+) -> i32 {
+    if logits_ptr.is_null() || tokens_ptr.is_null() || counts_ptr.is_null() || out_weights.is_null() {
+        return -1;
+    }
+    let logits = std::slice::from_raw_parts(logits_ptr, vocab_size);
+    let tokens = std::slice::from_raw_parts(tokens_ptr, k);
+    let counts = std::slice::from_raw_parts(counts_ptr, k);
+    match solve_residual(logits, tokens, counts, l1) {
+        Ok(w) => {
+            std::ptr::copy_nonoverlapping(w.as_ptr(), out_weights, k);
+            0
+        }
+        Err(_) => -2,
+    }
+}
+
+/// Exact KKT residual solver C-ABI for pre-normalized log-probabilities `zt[0..k)`.
+///
+/// # Safety
+/// Pointer arguments must be valid for length `k`.
+#[no_mangle]
+pub unsafe extern "C" fn engramer_solve_residual_prenorm(
+    zt_ptr: *const f64,
+    k: usize,
+    outside: f64,
+    z_min_norm: f64,
+    z_max_norm: f64,
+    counts_ptr: *const f64,
+    l1: f64,
+    out_weights: *mut f32,
+) -> i32 {
+    if zt_ptr.is_null() || counts_ptr.is_null() || out_weights.is_null() || k == 0 {
+        return -1;
+    }
+    let zt = std::slice::from_raw_parts(zt_ptr, k);
+    let counts = std::slice::from_raw_parts(counts_ptr, k);
+    let w = solve_residual_prenormalized(zt, outside, z_min_norm, z_max_norm, counts, l1);
+    std::ptr::copy_nonoverlapping(w.as_ptr(), out_weights, k);
+    0
 }

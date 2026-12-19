@@ -1,0 +1,14 @@
+[package]
+name = "engramer-py"
+version = "0.1.0"
+edition = "2021"
+description = "PyO3 / maturin Python bindings for engramer-core"
+license = "MIT"
+
+[lib]
+name = "_engramer_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+engramer-core = { path = "../engramer-core" }
+pyo3 = { version = "0.22", features = ["extension-module"] }
