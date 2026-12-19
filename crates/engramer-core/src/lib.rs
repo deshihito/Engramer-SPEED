@@ -2,9 +2,11 @@
 
 pub mod crc32;
 pub mod ffi;
+pub mod fit_radix;
 pub mod hash_table;
 pub mod mmap_store;
 
+pub use fit_radix::{fit_from_docs, fit_from_flat_docs, fit_logits_row, FitError};
 pub use hash_table::{BuildError, Slot, SwissTable, SwissTableView, MAX_FIXED_ORDER};
 pub use mmap_store::{MmapStore, StoreError};
 
@@ -31,15 +33,10 @@ mod tests {
     #[test]
     fn backoff_lookup_longest_match_and_miss() {
         let tbl = sample_table();
-        // Exact 3-gram hit over [7, 1, 2, 3] -> matches [1, 2, 3]
         assert_eq!(tbl.lookup(&[7, 1, 2, 3]), Some((&[20u32][..], &[3.25f32][..])));
-        // Backoff to 2-gram [1, 2]
         assert_eq!(tbl.lookup(&[88, 1, 2]), Some((&[10u32, 11][..], &[1.5f32, -0.5][..])));
-        // Backoff to 1-gram [9]
         assert_eq!(tbl.lookup(&[5, 6, 7, 9]), Some((&[99u32][..], &[4.0f32][..])));
-        // Miss pruned immediately by unigram bitset
         assert_eq!(tbl.lookup(&[5, 6, 7, 8]), None);
-        // Empty context
         assert_eq!(tbl.lookup(&[]), None);
     }
 
@@ -66,7 +63,6 @@ mod tests {
         assert_eq!(store.lookup(&[5, 6, 7, 9]), Some((&[99u32][..], &[4.0f32][..])));
         assert_eq!(store.lookup(&[5, 6, 7, 8]), None);
 
-        // Verify C-ABI roundtrip
         let c_path = CString::new(path.to_str().unwrap()).unwrap();
         unsafe {
             let h = ffi::engramer_open(c_path.as_ptr(), true);
@@ -94,12 +90,10 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_file(&path);
 
-        // Corrupt magic
         let mut bad_magic = bytes.clone();
         bad_magic[0] ^= 0xFF;
         assert!(matches!(MmapStore::from_bytes(bad_magic, true), Err(StoreError::InvalidMagic)));
 
-        // Corrupt header CRC
         let mut bad_hcrc = bytes.clone();
         bad_hcrc[63] ^= 0x01;
         assert!(matches!(
@@ -107,7 +101,6 @@ mod tests {
             Err(StoreError::CorruptHeaderChecksum { .. })
         ));
 
-        // Corrupt payload byte
         let mut bad_payload = bytes.clone();
         bad_payload[70] ^= 0x01;
         assert!(matches!(
@@ -115,7 +108,6 @@ mod tests {
             Err(StoreError::CorruptPayloadChecksum { .. })
         ));
 
-        // Truncated
         assert!(matches!(
             MmapStore::from_bytes(bytes[..16].to_vec(), false),
             Err(StoreError::TruncatedFile)
