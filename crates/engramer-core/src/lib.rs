@@ -4,10 +4,12 @@ pub mod crc32;
 pub mod ffi;
 pub mod fit_radix;
 pub mod hash_table;
+pub mod kkt_solver;
 pub mod mmap_store;
 
 pub use fit_radix::{fit_from_docs, fit_from_flat_docs, fit_logits_row, FitError};
 pub use hash_table::{BuildError, Slot, SwissTable, SwissTableView, MAX_FIXED_ORDER};
+pub use kkt_solver::{solve_residual, solve_residual_prenormalized, KktError};
 pub use mmap_store::{MmapStore, StoreError};
 
 #[cfg(test)]
@@ -16,12 +18,7 @@ mod tests {
     use std::ffi::CString;
 
     fn sample_table() -> SwissTable {
-        // 3 contexts: [1, 2] (len 2), [1, 2, 3] (len 3), [9] (len 1)
-        let contexts = vec![
-            1, 2, 0, 0, // row 0: [1, 2]
-            1, 2, 3, 0, // row 1: [1, 2, 3]
-            9, 0, 0, 0, // row 2: [9]
-        ];
+        let contexts = vec![1, 2, 0, 0, 1, 2, 3, 0, 9, 0, 0, 0];
         let lengths = vec![2u8, 3u8, 1u8];
         let csr_offsets = vec![0, 2, 3, 4];
         let csr_tokens = vec![10, 11, 20, 99];
